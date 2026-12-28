@@ -1,0 +1,28 @@
+# BodyOS Release Notes
+
+Version: v2.0.0
+Release-Date: 2026-12-18
+License: Proprietary
+
+## [v2.0.0] - 2026-12-08
+
+### Features
+- **Real-time control** with 1000 Hz scheduling and Raspberry Pi CM5 runtime support.
+- **Dual-channel IPC** for synchronous control/configuration requests and high-frequency sensor streaming.
+- **CAN FD backends** for SocketCAN, Serial/CAN FD, and SPI/CAN FD devices.
+- **Four-node motor control** with enable/disable, torque commands, left/right mirror handling, and firmware configuration APIs.
+- **Protected work modes** (`NONE`, `AZ_CONTROL`, `USER_CONTROL`) with exclusive control ownership, lease renewal, and automatic handback to the default key process.
+- **Direct-control safety protection** for `USER_CONTROL`: torque command clamping, per-joint angle/speed limit zeroing, and automatic exit on driver alarm, over-temperature, link/driver timeout, or torque-command watchdog timeout.
+- **Per-module link monitoring** with dynamic sensor report timeouts, module heartbeat loss/recovery logging, and relaxed timeout during direct control.
+- **Full sensor streaming** for IMU, quaternion, motors, barometer, BMS, BLE controls, and leg boards.
+- **BLE assistance control** for EASE, ACC, TRAIN, BOOST, and expert modes, with safe assist/expert defaults on startup and control handback.
+- **Communication quality statistics** for synchronous IPC, stream loss, frame interval, jitter, and cross-process POSIX shared-memory snapshots.
+- **Hardware profiles** with configurable report periods, gear ratio, beep, LED, and haptic settings.
+- **Beep, WS2812 LED, and AW86907 haptic drivers** with startup cue sequence and standalone test tools.
+- **System diagnostics and factory tools** for CM5 system/RTC information, CANFD module configuration, Bluetooth, UART-CANFD, and RS-485 testing, plus wired/WiFi network mode switching.
+- **C++ and Python SDKs** with matched APIs and sensor data structures.
+- **Asynchronous CSV recording** with rotation, retention, and gzip compression.
+- **Daemon monitoring and readiness checks** for IPC, streaming, process state, alarms, link status, and CPU temperature.
+- **Systemd service lifecycle** with dedicated daemon, realtime setup, sensor-monitor, and wired-network services.
+- **SDK installation and upgrade tools** with custom roots, rollback, versioned `current` switching, uninstall cleanup, residual-process termination, and `/etc/profile.d/bodyos.sh` command PATH setup.
+- **Examples and third-party integration support** for hardware control, direct motor control, and BLE applications.
