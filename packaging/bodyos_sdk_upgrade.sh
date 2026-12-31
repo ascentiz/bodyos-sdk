@@ -4,6 +4,9 @@
 #
 # Usage:
 #   sudo ./bodyos_sdk_upgrade.sh <new-sdk-vX.Y.Z-0xadler32.tar.gz>               Upgrade
+#   sudo ./bodyos_sdk_upgrade.sh <new-sdk-vX.Y.Z-0xadler32.tar.gz> --demo <name> Deploy one optional 3rd-party demo (repeatable)
+#   sudo ./bodyos_sdk_upgrade.sh <new-sdk-vX.Y.Z-0xadler32.tar.gz> --all-demos   Deploy all optional 3rd-party demos
+#   sudo ./bodyos_sdk_upgrade.sh <new-sdk-vX.Y.Z-0xadler32.tar.gz> --list-demos  List optional demos in the package and exit
 #   sudo ./bodyos_sdk_upgrade.sh <new-sdk-vX.Y.Z-0xadler32.tar.gz> --update-network-service
 #                                                               Upgrade and update the wired network service
 #   sudo ./bodyos_sdk_upgrade.sh --rollback                      Roll back to the previous version
@@ -30,6 +33,17 @@ ok()    { echo -e "${GREEN}[ OK ]${NC} $*"; }
 warn()  { echo -e "${YELLOW}[WARN]${NC} $*"; }
 error() { echo -e "${RED}[FAIL]${NC} $*" >&2; }
 run()   { if [[ "$DRY_RUN" -eq 1 ]]; then echo "  [dry-run] $*"; else "$@"; fi; }
+
+list_demo_names() {
+    local root="$1" dir name
+    [[ -d "$root" ]] || return 0
+    for dir in "$root"/*; do
+        [[ -d "$dir" && ! -L "$dir" ]] || continue
+        name=$(basename "$dir")
+        [[ "$name" == .* ]] && continue
+        printf '%s\n' "$name"
+    done | sort
+}
 
 adler32_file() {
     python3 - "$1" <<'PY'
@@ -447,13 +461,17 @@ switch_to() {
     # =========================================================================
     # Phase 2: stop old BodyOS services and leftover processes (keep smart-network to avoid network loss during upgrade)
     # =========================================================================
-    local -a upgrade_units=(bodyos-daemon.service sensor-monitor-server.service)
+    local -a upgrade_units=(sensor-monitor-server.service)
     local unit discovered
     while IFS= read -r discovered; do
         [[ -n "$discovered" ]] || continue
         [[ "$discovered" == "bodyos-smart-network.service" ]] && continue
+        [[ "$discovered" == "bodyos-daemon.service" ]] && continue
         [[ " ${upgrade_units[*]} " == *" $discovered "* ]] || upgrade_units+=("$discovered")
     done < <(list_bodyos_units all)
+    # Stop dependents first; optional demo units with Wants=bodyos-daemon.service
+    # must not still be restarting when the daemon is stopped.
+    upgrade_units+=(bodyos-daemon.service)
 
     local -a old_main_pids=()
     local pid
@@ -681,12 +699,22 @@ do_uninstall() {
         fi
     done
 
+    # Stop dependents before bodyos-daemon. Optional demo units and the monitor
+    # have Wants=bodyos-daemon.service; if they are still active/restarting when
+    # the daemon stops, systemd can pull bodyos-daemon back up.
+    local -a unit_stop_order=()
+    for svc in "${unit_list[@]}"; do
+        [[ "$svc" == "bodyos-daemon.service" ]] && continue
+        unit_stop_order+=("$svc")
+    done
+    unit_stop_order+=(bodyos-daemon.service)
+
     if [[ "$DRY_RUN" -eq 1 ]]; then
         echo
         info "[DRY-RUN] The following actions would be performed (nothing is executed):"
         echo
         info "--- 1. Stop and disable systemd services ---"
-        for svc in "${unit_list[@]}"; do
+        for svc in "${unit_stop_order[@]}"; do
             if [[ -e "/etc/systemd/system/$svc" || -L "/etc/systemd/system/$svc" ]]; then
                 echo "  systemctl disable $svc && systemctl stop $svc"
             elif systemctl is-active --quiet "$svc"; then
@@ -777,7 +805,7 @@ do_uninstall() {
     # ---- 1. Stop services ----
     info "Stopping and disabling systemd services ..."
     local units_changed=0
-    for svc in "${unit_list[@]}"; do
+    for svc in "${unit_stop_order[@]}"; do
         if [[ -e "/etc/systemd/system/$svc" || -L "/etc/systemd/system/$svc" ]]; then
             if ! systemctl disable "$svc" 2>/dev/null; then
                 warn "systemctl disable $svc failed; enable links will be removed manually"
@@ -945,10 +973,24 @@ _uninstall_single_version() {
 do_upgrade() {
     local pkg="$1"
     local update_network_service=0
+    local all_demos=0
+    local list_demos=0
+    local -a requested_demos=()
+    local -a selected_demos=()
+    local -a selected_demo_units=()
     shift
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --update-network-service) update_network_service=1; shift ;;
+            --demo)
+                [[ $# -ge 2 && -n "$2" ]] || { error "--demo requires a demo name"; return 1; }
+                requested_demos+=("$2"); shift 2 ;;
+            --demo=*)
+                demo_name="${1#*=}"
+                [[ -n "$demo_name" ]] || { error "--demo requires a demo name"; return 1; }
+                requested_demos+=("$demo_name"); shift ;;
+            --all-demos) all_demos=1; shift ;;
+            --list-demos) list_demos=1; shift ;;
             *) error "Unknown argument: $1"; return 1 ;;
         esac
     done
@@ -962,6 +1004,85 @@ do_upgrade() {
 
     [[ -f "$pkg" ]] || { error "File not found: $pkg"; return 1; }
     verify_sdk_package_checksum "$pkg" || return 1
+
+    # ---- 1. Extract to a temporary directory ----
+    UPGRADE_TMP_DIR=$(mktemp -d)
+    local tmp="$UPGRADE_TMP_DIR"
+    tar xzf "$pkg" -C "$tmp" || { error "Extraction failed"; return 1; }
+
+    # ---- 2. Locate the SDK source ----
+    local sdk_src
+    sdk_src=$(find "$tmp" -maxdepth 2 -name VERSION -type f -exec dirname {} \; | head -1)
+    [[ -z "$sdk_src" ]] && { error "Archive is missing the VERSION file"; return 1; }
+
+    local demo_root="$sdk_src/3rd-party-demo"
+    if [[ "$list_demos" -eq 1 ]]; then
+        list_demo_names "$demo_root"
+        return 0
+    fi
+
+    local -a available_demos=()
+    mapfile -t available_demos < <(list_demo_names "$demo_root")
+    if [[ "$all_demos" -eq 1 ]]; then
+        if [[ ${#available_demos[@]} -eq 0 ]]; then
+            error "No optional demos available under $demo_root"
+            return 1
+        fi
+        local candidate
+        for candidate in "${available_demos[@]}"; do
+            selected_demos+=("$candidate")
+        done
+    fi
+    local demo_name existing found
+    for demo_name in "${requested_demos[@]}"; do
+        if [[ "$demo_name" == "all" ]]; then
+            if [[ ${#available_demos[@]} -eq 0 ]]; then
+                error "No optional demos available under $demo_root"
+                return 1
+            fi
+            local candidate
+            for candidate in "${available_demos[@]}"; do
+                found=0
+                if [[ ${#selected_demos[@]} -gt 0 ]]; then
+                    for existing in "${selected_demos[@]}"; do
+                        [[ "$existing" == "$candidate" ]] && found=1
+                    done
+                fi
+                [[ "$found" -eq 0 ]] && selected_demos+=("$candidate")
+            done
+            continue
+        fi
+        if [[ ! "$demo_name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            error "Invalid demo name: $demo_name"
+            return 1
+        fi
+        if [[ ! -d "$demo_root/$demo_name" ]]; then
+            error "Unknown demo '$demo_name'. Available demos: ${available_demos[*]:-(none)}"
+            return 1
+        fi
+        found=0
+        if [[ ${#selected_demos[@]} -gt 0 ]]; then
+            for existing in "${selected_demos[@]}"; do
+                [[ "$existing" == "$demo_name" ]] && found=1
+            done
+        fi
+        [[ "$found" -eq 0 ]] && selected_demos+=("$demo_name")
+    done
+
+    local demo unit
+    for demo in "${selected_demos[@]}"; do
+        for unit in "$demo_root/$demo"/systemd/*.service; do
+            [[ -f "$unit" ]] || continue
+            unit=$(basename "$unit")
+            found=0
+            if [[ ${#selected_demo_units[@]} -gt 0 ]]; then
+                for existing in "${selected_demo_units[@]}"; do
+                    [[ "$existing" == "$unit" ]] && found=1
+                done
+            fi
+            [[ "$found" -eq 0 ]] && selected_demo_units+=("$unit")
+        done
+    done
 
     # The upgrade script requires an existing valid version directory; for first-time installation use bodyos_sdk_install.sh to set up the user/configuration/services.
     local current_target current_ver
@@ -980,16 +1101,6 @@ do_upgrade() {
         error "  tar xzf $pkg && cd <extracted-sdk-dir> && sudo ./bodyos_sdk_install.sh"
         return 1
     fi
-
-    # ---- 1. Extract to a temporary directory ----
-    UPGRADE_TMP_DIR=$(mktemp -d)
-    local tmp="$UPGRADE_TMP_DIR"
-    tar xzf "$pkg" -C "$tmp" || { error "Extraction failed"; return 1; }
-
-    # ---- 2. Locate the SDK source ----
-    local sdk_src
-    sdk_src=$(find "$tmp" -maxdepth 2 -name VERSION -type f -exec dirname {} \; | head -1)
-    [[ -z "$sdk_src" ]] && { error "Archive is missing the VERSION file"; return 1; }
 
     if [[ "$update_network_service" -eq 1 ]]; then
         local new_unit="$sdk_src/systemd/bodyos-smart-network.service"
@@ -1017,6 +1128,26 @@ do_upgrade() {
     # ---- 3. Copy to the version directory ----
     mkdir -p "$DEPLOY_ROOT"
     cp -r "$sdk_src" "$dest"
+    rm -rf "$dest/3rd-party-demo"
+    if [[ ${#selected_demos[@]} -gt 0 ]]; then
+        info "Deploying optional demos into new version: ${selected_demos[*]}"
+        for demo in "${selected_demos[@]}"; do
+            demo_src="$demo_root/$demo"
+            shopt -s dotglob nullglob
+            for entry in "$demo_src"/*; do
+                entry_name=$(basename "$entry")
+                if [[ -d "$entry" ]]; then
+                    mkdir -p "$dest/$entry_name"
+                    cp -a "$entry/." "$dest/$entry_name/"
+                else
+                    cp -a "$entry" "$dest/$entry_name"
+                fi
+            done
+            shopt -u dotglob nullglob
+        done
+    else
+        info "No optional 3rd-party demos selected; skipping demo deployment"
+    fi
     info "New version extracted to: $dest"
 
     # ---- 4. Sync systemd / udev / logrotate (if changed) ----
@@ -1124,6 +1255,33 @@ do_upgrade() {
         systemctl daemon-reload || true
     fi
 
+    # ---- Deploy selected optional 3rd-party demo units ----
+    if [[ ${#selected_demos[@]} -gt 0 ]]; then
+        if [[ ${#selected_demo_units[@]} -gt 0 ]]; then
+            info "Installing systemd units for optional demos: ${selected_demo_units[*]}"
+            for unit_name in "${selected_demo_units[@]}"; do
+                install -o root -g root -m 0644 "$dest/systemd/$unit_name" "/etc/systemd/system/$unit_name"
+            done
+            systemctl daemon-reload
+        fi
+        if [[ ${#selected_demo_units[@]} -gt 0 ]]; then
+            for unit_name in "${selected_demo_units[@]}"; do
+                if systemctl enable "$unit_name" && systemctl restart "$unit_name"; then
+                    sleep 1
+                    if systemctl is-active --quiet "$unit_name"; then
+                        ok "Demo service enabled and started: $unit_name"
+                    else
+                        warn "Demo service $unit_name is not active; check: journalctl -u $unit_name -n 50 --no-pager"
+                    fi
+                else
+                    warn "Demo service $unit_name failed to start; check: journalctl -u $unit_name -n 50 --no-pager"
+                fi
+            done
+        fi
+    else
+        info "No optional 3rd-party demos selected; no demo services deployed"
+    fi
+
     # ---- 6. Clean up old versions (keep current + previous) ----
     local versions count
     versions=$(ls -1 "$DEPLOY_ROOT" | grep -E '^v[0-9]' | sort -V)
@@ -1173,6 +1331,6 @@ case "${1:-}" in
         shift
         do_uninstall "$@" ;;
     -h|--help)       sed -n '/^# Usage/,/^# ===/p' "$0" | sed 's/^# \?//' ;;
-    "")              error "Usage: $0 <sdk-vX.Y.Z-0xadler32.tar.gz> [--update-network-service] | --rollback | --rollback-to vX.Y.Z | --list | --uninstall"; exit 1 ;;
+    "")              error "Usage: $0 <sdk-vX.Y.Z-0xadler32.tar.gz> [--demo <name>...|--all-demos|--list-demos] [--update-network-service] | --rollback | --rollback-to vX.Y.Z | --list | --uninstall"; exit 1 ;;
     *)               do_upgrade "$@" ;;
 esac

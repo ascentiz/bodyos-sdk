@@ -39,6 +39,7 @@ check_package python3 "Python 3"
 check_package zlib1g "zlib runtime"
 check_package libgpiod3 "libgpiod runtime"
 check_package libsystemd0 "libsystemd runtime"
+check_package libssl-dev "OpenSSL development library"
 check_package libyaml-0-2 "libyaml runtime"
 check_package bluez "BlueZ"
 check_package systemd "systemd"
@@ -48,7 +49,7 @@ check_package coreutils "coreutils"
 
 if command -v ldconfig >/dev/null 2>&1; then
     cache="$(ldconfig -p 2>/dev/null || true)"
-    for spec in "libgpiod.so libgpiod" "libsystemd.so libsystemd" "libyaml-0.so libyaml" "libz.so zlib"; do
+    for spec in "libgpiod.so libgpiod" "libsystemd.so libsystemd" "libssl.so libssl" "libyaml-0.so libyaml" "libz.so zlib"; do
         read -r soname label <<<"$spec"
         if grep -q "$soname" <<<"$cache"; then
             ok_items+=("$label library")

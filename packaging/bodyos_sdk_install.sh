@@ -14,6 +14,9 @@
 #
 # Options:
 #   --root <path>          Deploy root, default /opt/bodyos
+#   --demo <name>          Deploy one optional 3rd-party demo (repeatable; on an existing same-version install, adds the demo without reinstalling the SDK)
+#   --all-demos            Deploy all optional 3rd-party demos
+#   --list-demos           List optional demos available in this package and exit
 #   --no-python            Skip the Python SDK
 #   --no-systemd           Skip systemd deployment
 #   --no-user              Skip user/group creation
@@ -27,6 +30,11 @@ INSTALL_PYTHON=1
 INSTALL_SYSTEMD=1
 CREATE_USER=1
 DRY_RUN=0
+ALL_DEMOS=0
+LIST_DEMOS=0
+REQUESTED_DEMOS=()
+DEPLOY_DEMOS=()
+DEMO_UNITS=()
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; NC='\033[0m'
 info()  { echo -e "${BLUE}[INFO]${NC} $*"; }
@@ -34,6 +42,151 @@ ok()    { echo -e "${GREEN}[ OK ]${NC} $*"; }
 warn()  { echo -e "${YELLOW}[WARN]${NC} $*"; }
 error() { echo -e "${RED}[FAIL]${NC} $*" >&2; }
 run()   { if [[ "$DRY_RUN" -eq 1 ]]; then echo "  [dry-run] $*"; else "$@"; fi; }
+
+list_demo_names() {
+    local dir name
+    [[ -d "$DEMO_ROOT" ]] || return 0
+    for dir in "$DEMO_ROOT"/*; do
+        [[ -d "$dir" && ! -L "$dir" ]] || continue
+        name=$(basename "$dir")
+        [[ "$name" == .* ]] && continue
+        printf '%s\n' "$name"
+    done | sort
+}
+
+add_selected_demo() {
+    local candidate="$1" existing
+    if [[ ${#DEPLOY_DEMOS[@]} -gt 0 ]]; then
+        for existing in "${DEPLOY_DEMOS[@]}"; do
+            [[ "$existing" == "$candidate" ]] && return 0
+        done
+    fi
+    DEPLOY_DEMOS+=("$candidate")
+}
+
+resolve_demos() {
+    local -a available=()
+    mapfile -t available < <(list_demo_names)
+    if [[ "$ALL_DEMOS" -eq 1 ]]; then
+        if [[ ${#available[@]} -eq 0 ]]; then
+            error "No optional demos available under $DEMO_ROOT"
+            exit 1
+        fi
+        local candidate
+        for candidate in "${available[@]}"; do
+            add_selected_demo "$candidate"
+        done
+        return 0
+    fi
+    local name candidate
+    for name in "${REQUESTED_DEMOS[@]}"; do
+        if [[ "$name" == "all" ]]; then
+            if [[ ${#available[@]} -eq 0 ]]; then
+                error "No optional demos available under $DEMO_ROOT"
+                exit 1
+            fi
+            for candidate in "${available[@]}"; do
+                add_selected_demo "$candidate"
+            done
+            continue
+        fi
+        if [[ ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            error "Invalid demo name: $name"
+            exit 1
+        fi
+        if [[ ! -d "$DEMO_ROOT/$name" ]]; then
+            error "Unknown demo '$name'. Available demos: ${available[*]:-(none)}"
+            exit 1
+        fi
+        add_selected_demo "$name"
+    done
+}
+
+add_demo_unit() {
+    local candidate="$1" existing
+    if [[ ${#DEMO_UNITS[@]} -gt 0 ]]; then
+        for existing in "${DEMO_UNITS[@]}"; do
+            [[ "$existing" == "$candidate" ]] && return 0
+        done
+    fi
+    DEMO_UNITS+=("$candidate")
+}
+
+collect_demo_units() {
+    DEMO_UNITS=()
+    local demo unit
+    if [[ ${#DEPLOY_DEMOS[@]} -eq 0 ]]; then
+        return 0
+    fi
+    for demo in "${DEPLOY_DEMOS[@]}"; do
+        for unit in "$DEMO_ROOT/$demo"/systemd/*.service; do
+            [[ -f "$unit" ]] || continue
+            add_demo_unit "$(basename "$unit")"
+        done
+    done
+}
+
+copy_demo_payloads() {
+    local target_dir="$1" demo demo_src entry entry_name
+    [[ ${#DEPLOY_DEMOS[@]} -gt 0 ]] || return 0
+    info "Deploying optional demos into version directory: ${DEPLOY_DEMOS[*]}"
+    for demo in "${DEPLOY_DEMOS[@]}"; do
+        demo_src="$DEMO_ROOT/$demo"
+        shopt -s dotglob nullglob
+        for entry in "$demo_src"/*; do
+            entry_name=$(basename "$entry")
+            if [[ -d "$entry" ]]; then
+                run mkdir -p "$target_dir/$entry_name"
+                run cp -a "$entry/." "$target_dir/$entry_name/"
+            else
+                run cp -a "$entry" "$target_dir/$entry_name"
+            fi
+        done
+        shopt -u dotglob nullglob
+    done
+}
+
+install_demo_units() {
+    local demo src unit dst
+    [[ ${#DEPLOY_DEMOS[@]} -gt 0 ]] || return 0
+    info "Deploying systemd units for optional demos: ${DEPLOY_DEMOS[*]}"
+    for demo in "${DEPLOY_DEMOS[@]}"; do
+        for src in "$DEMO_ROOT/$demo"/systemd/*.service; do
+            [[ -f "$src" ]] || continue
+            unit=$(basename "$src")
+            dst="/etc/systemd/system/$unit"
+            if [[ "$DEPLOY_ROOT" != "/opt/bodyos" ]]; then
+                if [[ "$DRY_RUN" -eq 0 ]]; then
+                    sed "s|/opt/bodyos|$DEPLOY_ROOT|g" "$src" > "$dst"
+                else
+                    echo "  [dry-run] sed /opt/bodyos -> $DEPLOY_ROOT, $src -> $dst"
+                fi
+            else
+                run install -o root -g root -m 0644 "$src" "$dst"
+            fi
+        done
+    done
+}
+
+start_demo_services() {
+    [[ ${#DEMO_UNITS[@]} -gt 0 ]] || return 0
+    local unit
+    info "Enabling and starting optional demo services: ${DEMO_UNITS[*]}"
+    for unit in "${DEMO_UNITS[@]}"; do
+        if run systemctl enable "$unit" && run systemctl restart "$unit"; then
+            if [[ "$DRY_RUN" -eq 0 ]]; then
+                sleep 1
+            fi
+            if [[ "$DRY_RUN" -eq 1 ]] || systemctl is-active --quiet "$unit"; then
+                ok "Demo service enabled and started: $unit"
+            else
+                warn "Demo service $unit is not active; check: journalctl -u $unit -n 50 --no-pager"
+            fi
+        else
+            warn "Demo service $unit failed to start; check: journalctl -u $unit -n 50 --no-pager"
+        fi
+    done
+}
 
 usage() {
     sed -n '/^# Usage/,/^# ===/p' "$0" | sed 's/^# \?//'
@@ -47,6 +200,15 @@ while [[ $# -gt 0 ]]; do
             DEPLOY_ROOT=$(readlink -m -- "$2")
             [[ "$DEPLOY_ROOT" != "/" ]] || { error "Cannot use / as the deploy root"; exit 1; }
             shift 2 ;;
+        --demo)
+            [[ $# -ge 2 && -n "$2" ]] || { error "--demo requires a demo name"; exit 1; }
+            REQUESTED_DEMOS+=("$2"); shift 2 ;;
+        --demo=*)
+            demo_name="${1#*=}"
+            [[ -n "$demo_name" ]] || { error "--demo requires a demo name"; exit 1; }
+            REQUESTED_DEMOS+=("$demo_name"); shift ;;
+        --all-demos)   ALL_DEMOS=1; shift ;;
+        --list-demos)  LIST_DEMOS=1; shift ;;
         --no-python)   INSTALL_PYTHON=0; shift ;;
         --no-systemd)  INSTALL_SYSTEMD=0; shift ;;
         --no-user)     CREATE_USER=0; shift ;;
@@ -56,29 +218,72 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# ---- Locate SDK ----
+SDK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DEMO_ROOT="$SDK_DIR/3rd-party-demo"
+
+if [[ "$LIST_DEMOS" -eq 1 ]]; then
+    list_demo_names
+    exit 0
+fi
+
 if [[ "$DRY_RUN" -eq 0 && "$EUID" -ne 0 ]]; then
     error "Please run with sudo"
     exit 1
 fi
 
-# ---- Locate SDK ----
-SDK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 [[ ! -f "$SDK_DIR/VERSION" ]] && { error "Cannot find $SDK_DIR/VERSION"; exit 1; }
 SDK_VERSION=$(tr -d '\r\n ' < "$SDK_DIR/VERSION")
 [[ -z "$SDK_VERSION" ]] && { error "VERSION file is empty"; exit 1; }
 [[ "$SDK_VERSION" =~ ^v[0-9][a-zA-Z0-9._+-]*$ ]] || { error "Invalid SDK version: $SDK_VERSION"; exit 1; }
 
+resolve_demos
+collect_demo_units
+
 info "SDK version:   $SDK_VERSION"
 info "Deploy root:   $DEPLOY_ROOT"
 info "SDK directory: $SDK_DIR"
+info "Optional demos: ${DEPLOY_DEMOS[*]:-none}"
 
 VERSION_DIR="$DEPLOY_ROOT/$SDK_VERSION"
 CURRENT_LINK="$DEPLOY_ROOT/current"
 
 # ---- Prevent overwriting an existing install or services left by a failed attempt ----
 if [[ -e "$CURRENT_LINK" || -L "$CURRENT_LINK" || -e "$VERSION_DIR" || -L "$VERSION_DIR" ]]; then
+    current_target=""
+    current_target_ver=""
+    if [[ -L "$CURRENT_LINK" || -d "$CURRENT_LINK" ]]; then
+        current_target=$(readlink -f "$CURRENT_LINK" 2>/dev/null || true)
+    fi
+    if [[ -n "$current_target" && "$current_target" == "$DEPLOY_ROOT"/* && -d "$current_target" && -f "$current_target/VERSION" ]]; then
+        current_target_ver=$(tr -d '\r\n ' < "$current_target/VERSION")
+    fi
+    if [[ "$current_target_ver" == "$SDK_VERSION" ]]; then
+        if [[ ${#DEPLOY_DEMOS[@]} -eq 0 ]]; then
+            error "SDK $SDK_VERSION is already installed at $current_target"
+            error "To add optional demos, rerun with --demo <name> or --all-demos."
+            exit 1
+        fi
+        info "SDK $SDK_VERSION is already installed; adding optional demos: ${DEPLOY_DEMOS[*]}"
+        copy_demo_payloads "$current_target"
+        if [[ "$INSTALL_SYSTEMD" -eq 1 ]]; then
+            install_demo_units
+            if [[ "$DRY_RUN" -eq 0 ]]; then
+                systemctl daemon-reload
+            fi
+            start_demo_services
+        else
+            warn "systemd skipped; demo files were copied but demo services were not installed or started"
+        fi
+        ok "Optional demos added to SDK $SDK_VERSION"
+        exit 0
+    fi
     error "Existing installation or leftover version detected; the installer will not overwrite: $DEPLOY_ROOT"
-    error "To upgrade use bodyos_sdk_upgrade.sh; to reinstall, uninstall first"
+    if [[ -n "$current_target_ver" && "$current_target_ver" != "$SDK_VERSION" ]]; then
+        error "Installed version is $current_target_ver but this package is $SDK_VERSION; use bodyos_sdk_upgrade.sh to upgrade or extract the matching SDK package."
+    else
+        error "To upgrade use bodyos_sdk_upgrade.sh; to reinstall, uninstall first"
+    fi
     exit 1
 fi
 for svc in bodyos-daemon.service bodyos-realtime-setup.service sensor-monitor-server.service bodyos-smart-network.service; do
@@ -147,6 +352,7 @@ for d in bin lib include python cmake systemd udev logrotate examples; do
     fi
 done
 [[ -f "$SDK_DIR/NEWS" ]] && run cp "$SDK_DIR/NEWS" "$VERSION_DIR/"
+copy_demo_payloads "$VERSION_DIR"
 ok "Files deployed"
 
 # ---- 2. User/groups ----
@@ -260,6 +466,8 @@ if [[ "$INSTALL_SYSTEMD" -eq 1 ]]; then
             fi
         fi
     done
+
+    install_demo_units
 
     if [[ -f "$systemd_src_dir/sensor-monitor.conf" && ! -e /etc/bodyos/sensor-monitor.conf ]]; then
         run cp "$systemd_src_dir/sensor-monitor.conf" /etc/bodyos/sensor-monitor.conf
@@ -381,6 +589,8 @@ if [[ "$INSTALL_SYSTEMD" -eq 1 ]]; then
             fi
         fi
     fi
+
+    start_demo_services
 fi
 
 echo
@@ -391,6 +601,7 @@ info "Deploy root:     $DEPLOY_ROOT"
 info "Current version: $CURRENT_LINK -> $SDK_VERSION"
 info "User config:     /etc/bodyos/daemon.conf"
 info "Monitor config:  /etc/bodyos/sensor-monitor.conf"
+info "Optional demos:  ${DEPLOY_DEMOS[*]:-none}"
 info "Log directory:   /var/log/bodyos/"
 echo
 info "Common commands:"
