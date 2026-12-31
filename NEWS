@@ -1,10 +1,10 @@
 # BodyOS Release Notes
 
 Version: v2.0.0
-Release-Date: 2026-12-18
+Release-Date: 2026-12-31
 License: Proprietary
 
-## [v2.0.0] - 2026-12-08
+## [v2.0.0] - 2026-12-31
 
 ### Features
 - **Real-time control** with 1000 Hz scheduling and Raspberry Pi CM5 runtime support.
@@ -19,10 +19,11 @@ License: Proprietary
 - **Communication quality statistics** for synchronous IPC, stream loss, frame interval, jitter, and cross-process POSIX shared-memory snapshots.
 - **Hardware profiles** with configurable report periods, gear ratio, beep, LED, and haptic settings.
 - **Beep, WS2812 LED, and AW86907 haptic drivers** with startup cue sequence and standalone test tools.
-- **System diagnostics and factory tools** for CM5 system/RTC information, CANFD module configuration, Bluetooth, UART-CANFD, and RS-485 testing, plus wired/WiFi network mode switching.
+- **System diagnostics and factory tools** for CM5 system/RTC information, CANFD module configuration, Bluetooth, UART-CANFD, and interactive RS-485 UART3/UART4 testing with channel/mode switching and RX statistics, plus wired/WiFi network mode switching.
 - **C++ and Python SDKs** with matched APIs and sensor data structures.
 - **Asynchronous CSV recording** with rotation, retention, and gzip compression.
 - **Daemon monitoring and readiness checks** for IPC, streaming, process state, alarms, link status, and CPU temperature.
 - **Systemd service lifecycle** with dedicated daemon, realtime setup, sensor-monitor, and wired-network services.
-- **SDK installation and upgrade tools** with custom roots, rollback, versioned `current` switching, uninstall cleanup, residual-process termination, and `/etc/profile.d/bodyos.sh` command PATH setup.
-- **Examples and third-party integration support** for hardware control, direct motor control, and BLE applications.
+- **SDK installation and upgrade tools** with custom roots, rollback, versioned `current` switching, dependency-first service stop ordering, uninstall cleanup, residual-process termination, and `/etc/profile.d/bodyos.sh` command PATH setup.
+- **Optional third-party demo deployment** in the SDK installer/upgrader with `--list-demos`, repeatable `--demo <name>`, and `--all-demos`; demos are not deployed by default, and additional demos can be appended to an existing same-version installation without reinstalling the core SDK. The initial package includes the RayNeo glasses Wi-Fi/BLE demo service.
+- **Five C++ SDK examples and Python samples** covering assist, boost, and expert control, direct motor control, BLE integration, and sensor/CSV recording.
